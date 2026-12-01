@@ -29,3 +29,53 @@ Expect the embedding endpoint to be the real bottleneck. Raise the TPM quota or 
 Parse Excel in streaming mode with openpyxl read-only or calamine, so a large workbook does not exhaust memory and crash the instance.
 
 Two things would sharpen this advice: how you chunk Excel today, and whether your index count is many small indexes or a few large ones. The second decides whether S3 HD stays.
+
+
+=============================================================================================================================================================
+
+No. Parquet captures the cell values only. Everything else in a workbook needs its own handling, and for most of it the honest answer is that nothing in a RAG index can hold it faithfully, so you store it separately and index a description of it.
+
+Here is what a workbook can contain and what to do with each.
+
+**Charts**
+
+A chart is a rendering of cell data that is already in your Parquet file, so the numbers are not lost. What is lost is the fact that someone chose to present that data as a chart, plus the title and axis labels. openpyxl exposes chart objects with their title, type, and the cell ranges they reference. Extract that into a short text record: "Bar chart 'Revenue by region' on sheet Sales, plotting B2:B14 against A2:A14". Index that text. If a user asks about the chart, the router answers from the underlying data and can say which chart it came from. Rendering the chart to an image requires LibreOffice or Excel itself, and it is rarely worth it.
+
+**Embedded images**
+
+openpyxl can pull images out of a sheet. Store each as a file in Blob, run it through a vision model or Azure Document Intelligence to get a caption or OCR text, and index that text with a pointer to the image. This is the same path you should already use for images inside PDFs. If the image is a screenshot of a table, OCR recovers the data and you can treat it like a small sheet.
+
+**Formulas**
+
+Values are what matter for answering questions, so Parquet of the computed values is correct for retrieval. If the "how" matters, formulas can be extracted as text per cell and stored in a sidecar JSON, indexed only as a summary of which columns are computed and how. Note that openpyxl reads either formulas or cached values, not both at once, so you open the file twice. Files saved by tools other than Excel may have no cached values at all, which means you need LibreOffice headless to recalculate.
+
+**Pivot tables**
+
+A pivot is a view over a source range. Index the source data as a sheet, and record the pivot's layout as text the same way as a chart. Do not try to index the pivot's rendered cells as a separate table.
+
+**Cell comments and notes**
+
+These are often the most valuable free text in a workbook. Extract them as text with their cell reference and sheet, and index them as normal text chunks.
+
+**Merged cells, multi-table sheets, and formatting**
+
+These affect parsing, not storage. Your conversion step must unmerge headers, split sheets that contain more than one table, and detect header rows. Colors and fonts carry meaning sometimes, red cells for overdue items for example, but there is no good general way to keep that. Accept the loss unless a specific customer workbook depends on it.
+
+**Hidden sheets, data validation lists, named ranges, macros**
+
+Hidden sheets should still be converted, but flagged so the router can respect visibility if it matters. Named ranges give you good human names for data regions and are worth recording. Data validation and macros carry no retrievable content and can be dropped. Never execute macros.
+
+**The practical shape**
+
+Each uploaded workbook produces a small bundle in Blob:
+
+- One Parquet file per data table
+- Extracted images as files
+- One manifest JSON describing sheets, charts, pivots, comments, formulas, named ranges, and image captions
+- The original .xlsx
+
+And a small number of index documents: one per table, one per image caption, and chunks of the manifest text for comments and chart descriptions. The index stays small, and nothing is thrown away because the original and the manifest are always one pointer away.
+
+**What you should decide, not engineer**
+
+Covering every feature costs a lot of parser code and most of it will rarely be queried. Sample your actual uploads and count how many contain charts, images, or comments. Build the extractors for what appears in more than a few percent of files, and for the rest let the router fall back to "this workbook also contains a chart and two images, here is the original file".
