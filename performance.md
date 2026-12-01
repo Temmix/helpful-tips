@@ -33,6 +33,63 @@ Two things would sharpen this advice: how you chunk Excel today, and whether you
 
 =============================================================================================================================================================
 
+
+
+
+
+Yes, and this is the highest-leverage change you can make. The trick is to stop thinking of "the Excel file" as one thing. A workbook is really three things with different best formats: the data, the meaning of the data, and the original file.
+
+**Convert the data to Parquet**
+
+Each sheet becomes one Parquet file in Blob Storage. Parquet is columnar and compressed, so a 200 MB workbook typically lands at 10 to 30 MB and loads in seconds with pandas, polars, or DuckDB. It keeps types, so dates and numbers stay dates and numbers instead of strings. For messy sheets with merged headers or multiple tables per sheet, a normalization step at conversion time pays for itself: detect the header row, drop blank rows and columns, and name the columns.
+
+For the question-answering side, DuckDB can query Parquet in Blob directly with no database server. Postgres is the better choice if you need concurrent users, row-level security, or joins across many uploaded files.
+
+**Index only the description**
+
+What goes into Azure AI Search is one small document per sheet, not the rows:
+
+- Sheet name, file name, owner, upload date
+- Column names with inferred types and a few example values each
+- Row count and a short LLM-generated summary of what the table is about
+- A pointer to the Parquet file
+
+That document is a few KB with one vector. A workbook that used to produce 50,000 index entries now produces 5. Index growth from spreadsheets effectively stops.
+
+**Keep the original in Blob**
+
+Store the uploaded .xlsx as-is for audit, download, and reprocessing when you improve the converter. It costs cents and never touches the index.
+
+**How it stays usable at query time**
+
+The RAG pipeline becomes a router:
+
+1. Search the index normally. If the top hits are spreadsheet descriptions, the question is about tabular data.
+2. Hand the LLM the matching sheet schema and samples, and ask it to write a SQL query.
+3. Run the query against the Parquet file with DuckDB, with a row limit and a read-only connection.
+4. Return the result rows to the LLM to phrase the answer, with the file and sheet cited.
+
+This answers aggregations, filters, and lookups that vector search over row chunks could never do reliably. A question like "which region missed target in March" becomes a real query instead of a guess from the nearest-looking rows.
+
+**When you still want some text chunks**
+
+Some sheets are really documents: a list of policy notes, a glossary, free-text comments. Detect these by column type: if a sheet is dominated by long text columns, chunk those rows in groups of 20 to 50 with the header repeated and index them as normal text. Numeric-heavy sheets go to Parquet only. A simple heuristic on average cell length and fraction of numeric cells handles most workbooks.
+
+**Conversion pipeline**
+
+Blob trigger on .xlsx upload, then a function that streams the workbook with openpyxl in read-only mode or calamine, writes one Parquet per sheet, computes the schema and samples, calls the LLM once for the summary, and uploads the handful of index documents. Parsing and writing Parquet is fast enough that a single function invocation handles most workbooks. Only very large multi-sheet files need fan-out per sheet.
+
+**What you give up**
+
+Formulas, formatting, charts, and cell comments do not survive. Values are stored as computed, which is what you want for answering questions. If users ask about how a number was calculated, keep the original file for that and point them to it.
+
+If you tell me what kinds of spreadsheets dominate your uploads, financial tables, lists, exports from another system, I can suggest the right normalization rules and whether DuckDB or Postgres fits.
+
+
+
+
+
+==================================================================================================================================================================================
 No. Parquet captures the cell values only. Everything else in a workbook needs its own handling, and for most of it the honest answer is that nothing in a RAG index can hold it faithfully, so you store it separately and index a description of it.
 
 Here is what a workbook can contain and what to do with each.
