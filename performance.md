@@ -136,3 +136,83 @@ And a small number of index documents: one per table, one per image caption, and
 **What you should decide, not engineer**
 
 Covering every feature costs a lot of parser code and most of it will rarely be queried. Sample your actual uploads and count how many contain charts, images, or comments. Build the extractors for what appears in more than a few percent of files, and for the rest let the router fall back to "this workbook also contains a chart and two images, here is the original file".
+
+
+======================================================================================================================================================
+
+
+The idea is a two-step profile. Parquet makes step one cheap because it is columnar: computing a column's min, max, distinct count, or top values reads only that column, and row counts and min/max per column are already in the file footer. You then hand that compact profile to the LLM once and get a plain-language summary. Rows never go to the model or the index.
+
+**Step 1: compute a statistical profile with DuckDB**
+
+For each column you want type, null rate, distinct count, and a few representative values. Numeric columns get min, max, mean. Date columns get the range. Text columns get the most frequent values. Plus the row count and a handful of sample rows.
+
+```python
+import duckdb, json
+
+def profile_sheet(parquet_path: str, sample_rows: int = 5) -> dict:
+    con = duckdb.connect()
+    rel = con.sql(f"SELECT * FROM read_parquet('{parquet_path}')")
+    cols = rel.columns
+    types = dict(zip(cols, [str(t) for t in rel.types]))
+    row_count = con.sql(f"SELECT count(*) FROM read_parquet('{parquet_path}')").fetchone()[0]
+
+    profile = {"row_count": row_count, "columns": []}
+    for col in cols:
+        q = f'"{col}"'
+        base = f"read_parquet('{parquet_path}')"
+        nulls, distinct = con.sql(
+            f"SELECT count(*) - count({q}), approx_count_distinct({q}) FROM {base}"
+        ).fetchone()
+        entry = {"name": col, "type": types[col],
+                 "null_pct": round(100 * nulls / max(row_count, 1), 1),
+                 "distinct": distinct}
+        if types[col] in ("BIGINT", "DOUBLE", "DECIMAL", "INTEGER", "HUGEINT"):
+            entry["min"], entry["max"], entry["mean"] = con.sql(
+                f"SELECT min({q}), max({q}), round(avg({q}), 2) FROM {base}"
+            ).fetchone()
+        elif types[col].startswith(("DATE", "TIMESTAMP")):
+            entry["min"], entry["max"] = con.sql(
+                f"SELECT min({q}), max({q}) FROM {base}"
+            ).fetchone()
+        else:
+            entry["top_values"] = [r[0] for r in con.sql(
+                f"SELECT {q} FROM {base} WHERE {q} IS NOT NULL "
+                f"GROUP BY {q} ORDER BY count(*) DESC LIMIT 5"
+            ).fetchall()]
+        profile["columns"].append(entry)
+
+    profile["sample_rows"] = con.sql(
+        f"SELECT * FROM read_parquet('{parquet_path}') USING SAMPLE {sample_rows} ROWS"
+    ).fetchall()
+    return profile
+```
+
+For a 500k-row sheet this runs in a second or two and produces a few KB of JSON regardless of row count. `SUMMARIZE read_parquet(...)` in DuckDB gives you most of this in one call if you want less code.
+
+**Step 2: let the LLM write the summary from the profile**
+
+Send the profile, the sheet and file name, and any header text or comments you extracted, with a prompt along these lines: describe what this table is about, what each column means, the time period and entities it covers, and what questions it could answer. Ask for 3 to 5 sentences plus a one-line title. Cap the input by truncating top values and samples, so the call costs the same whether the sheet has 100 rows or 10 million.
+
+A typical output: "Monthly sales transactions for the EMEA region from Jan 2023 to Sep 2024, 48,210 rows. Each row is one invoice line with customer, product SKU, quantity, unit price and net amount in EUR. Covers 312 customers and 1,140 products. Suitable for revenue by period, customer or product, and top-seller questions."
+
+**Step 3: what goes into the index**
+
+One document per sheet, containing:
+
+- Title and LLM summary as the searchable text, with one embedding
+- The column list with types as a filterable or plain text field
+- Row count, date range, file name, sheet name, upload date as metadata
+- Pointer to the Parquet file and the original xlsx
+
+Keep the full profile JSON in Blob next to the Parquet, not in the index. The router loads it when it needs to write SQL, so the LLM sees exact column names and value examples at query time without them ever being indexed.
+
+**Two things that make the summary better**
+
+Infer semantic roles, not just types. A column with 48k distinct values and type VARCHAR is probably an ID. One with 12 distinct values is a category. One named "amount" with a mean in the thousands is money. A few rules on distinct ratio and name patterns let you tell the LLM "customer_id (identifier), region (category, 5 values), net_amount (currency)". The summaries get noticeably more accurate.
+
+Carry forward the workbook context. The file name, sheet name, the cell above the header, and any title row you stripped during normalization often say what the sheet is better than the data does. Pass those into the summary prompt.
+
+**Cost at scale**
+
+Profiling is pure DuckDB work on the Function App, no API calls. The only LLM call is one per sheet of a few thousand tokens, so a workbook with ten sheets costs ten small calls instead of thousands of embedding calls over row chunks. That is where both the index growth and the ingestion time disappear.
