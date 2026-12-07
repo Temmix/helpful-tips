@@ -657,3 +657,27 @@ if __name__ == "__main__":
     print("\nlookup:")
     print(execute_plan(lookup, fs))
 ```
+
+The module does two things: turns Excel into Parquet once, and answers questions about that Parquet without ever loading it.
+
+At upload time
+
+Read each sheet with fastexcel, a fast Rust parser, straight into an Arrow table.
+Write it as a Parquet file: compressed, split into row groups of 100k rows, with min and max recorded for every column in every row group.
+
+At question time
+
+Look at the footer only. describe_parquet reads the tiny metadata block at the end of the file and gets the column names, types, and min and max values. This is a few KB even for a file with millions of rows.
+Ask the LLM for a plan, not an answer. The prompt contains the question plus that column list. The model returns a small JSON: which file, which columns, which filters, which aggregation, which limit. It never sees data and never writes code.
+Validate the plan. Pydantic checks the JSON against a fixed set of operators and functions, and the code checks every column name against the real schema. Bad plans fail here, before any I/O.
+Turn the plan into Arrow expressions. Each filter becomes a pyarrow.compute expression with the value cast to the column's real type.
+Scan with pushdown. The columns and the filter expression are handed to a pyarrow.dataset scanner. It uses the row-group statistics to skip row groups that cannot match, and fetches only the column chunks it needs. On Azure Blob those fetches are HTTP range requests, so a question about March reads the March row groups and two columns, not the file.
+Aggregate in C++. The filtered batches go to Arrow's group-by kernels for sum, mean, count, and so on. Python only sees the final small result table.
+Return the result to the chatbot, which phrases it for the user.
+
+Why it is safe and fast
+
+The model fills in a form. It cannot produce arbitrary SQL or code.
+Everything heavy, parsing, filtering, aggregating, runs in Rust or C++.
+Memory is bounded by the matching rows, not the file size.
+No database to run, back up, or secure. Blob plus the Function App is the whole stack.
