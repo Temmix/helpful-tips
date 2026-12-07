@@ -1,56 +1,114 @@
-Here is the full picture for this option, built around one example workbook so each step is concrete.
+# RAG ingestion for large Excel files: Postgres + Parquet (Option B)
 
-The division of labour
+## The problem
 
-Each store does one job:
+Spreadsheets are currently chunked into thousands of tiny search documents. A 1.1M-row sheet becomes 1.1M index entries, each carrying an embedding, the text and metadata. That is what fills the Azure AI Search S3 HD index (single-index cap: 100 GB) and makes ingestion slow.
 
-Store	Holds	Size for a 1.2M-row workbook
-Blob Storage	original .xlsx, one Parquet per sheet, manifest JSON	~250 MB total
-Postgres	one table per sheet, plus a catalog table describing every loaded sheet	~150 MB
-Azure AI Search	one small document per sheet: title, summary, column list, pointer	~3 documents, a few KB
+The fix is to stop treating a spreadsheet as a document and treat it as a database table.
 
-The search index stops being the place where spreadsheet data lives. It only answers "which sheet is this question about". 
-Postgres answers the question itself. Parquet is the durable, cheap copy you can reload from at any time, so Postgres becomes 
-disposable: if you drop a table or change the schema design, you reload from Parquet in seconds instead of re-parsing Excel.
+## The division of labour
 
-Worked example: ingesting sales_2024.xlsx
+| Store            | Holds                                                               | Size for a 1.2M-row workbook |
+|------------------|---------------------------------------------------------------------|------------------------------|
+| Blob Storage     | original `.xlsx`, one Parquet per sheet, manifest JSON              | ~250 MB total                |
+| Postgres         | one table per sheet, plus a catalog table describing every sheet    | ~150 MB                      |
+| Azure AI Search  | one small document per sheet: title, summary, column list, pointer  | ~3 documents, a few KB       |
 
-Say a user uploads a 180 MB workbook with three sheets: Transactions (1.1M rows), Targets (2,400 rows), and Notes (300 rows of free-text comments). 
-Today that produces over a million index documents. Here is the new path.
+- The **search index** only answers "which sheet is this question about".
+- **Postgres** answers the question itself with SQL.
+- **Parquet** is the durable, cheap copy. Postgres becomes disposable: drop a table or change the schema design and reload from Parquet in seconds instead of re-parsing Excel.
 
-Step 1, split the workbook into sheet jobs. The blob trigger reads only the sheet names and enqueues one message per sheet. That is what lets 
-the Function App scale horizontally.
+## Worked example: ingesting `sales_2024.xlsx`
 
+A user uploads a 180 MB workbook with three sheets:
+
+- **Transactions**: 1.1M rows
+- **Targets**: 2,400 rows
+- **Notes**: 300 rows of free-text comments
+
+Today that produces over a million index documents. The new path:
+
+### Step 1: split the workbook into sheet jobs
+
+The blob trigger reads only the sheet names and enqueues one message per sheet. This is what lets the Function App scale horizontally.
+
+```python
 import fastexcel
+
 reader = fastexcel.read_excel(local_path)
 for name in reader.sheet_names:
     queue.send({"upload_id": upload_id, "blob": blob_url, "sheet": name})
+```
 
-Step 2, convert and load one sheet. A worker reads the sheet with calamine, cleans column names, writes Parquet to Blob, and bulk-loads Postgres. 
-For Transactions this is a few seconds to read and a few more to load.
+### Step 2: convert and load one sheet
 
-import re, polars as pl
+A worker reads the sheet with calamine (Rust parser, roughly 10x faster than openpyxl), cleans column names, writes Parquet to Blob, and bulk-loads Postgres.
+
+```python
+import re
+import polars as pl
 
 def clean(name: str) -> str:
     return re.sub(r"\W+", "_", name.strip().lower()).strip("_")[:63] or "col"
 
-df = pl.read_excel(local_path, sheet_name=sheet, engine="calamine",
-                   infer_schema_length=None, drop_empty_rows=True, drop_empty_cols=True)
+df = pl.read_excel(
+    local_path,
+    sheet_name=sheet,
+    engine="calamine",
+    infer_schema_length=None,   # scan all rows; Excel columns mix types
+    drop_empty_rows=True,
+    drop_empty_cols=True,
+)
 df = df.rename({c: clean(c) for c in df.columns})
 
+# 1. Durable copy in Blob
 parquet_url = f"az://rag-data/{upload_id}/{clean(sheet)}.parquet"
-df.write_parquet(parquet_url, compression="zstd", statistics=True,
-                 storage_options=blob_opts)
+df.write_parquet(
+    parquet_url,
+    compression="zstd",
+    statistics=True,
+    storage_options=blob_opts,
+)
 
-table = f"wb_{upload_id}.{clean(sheet)}"              # one schema per upload
+# 2. Queryable copy in Postgres, one schema per upload
+table = f"wb_{upload_id}.{clean(sheet)}"
 df.write_database(table, pg_uri, engine="adbc", if_table_exists="replace")
+```
 
-The ADBC engine streams the Arrow buffers straight into Postgres with a bulk ingest, so a million rows load in the order of ten to twenty seconds. 
-If you prefer psycopg, the equivalent is cursor.copy("COPY ... FROM STDIN") fed with write_row, which is the same mechanism with more code.
+The ADBC engine streams the Arrow buffers straight into Postgres as a bulk ingest, so a million rows load in roughly 10 to 20 seconds. The psycopg equivalent is `cursor.copy("COPY ... FROM STDIN")` fed with `write_row`.
 
-Step 3, profile and summarise. Run the Polars profile from the previous reply on the same DataFrame, call the LLM once for a plain-language summary, 
-and write a catalog row.
+### Step 3: profile and summarise
 
+Profile the DataFrame that is already in memory (no second read), call the LLM once for a plain-language summary, and write a catalog row.
+
+```python
+def profile_sheet(df: pl.DataFrame, sample_rows: int = 5) -> dict:
+    profile = {
+        "row_count": df.height,
+        "columns": [],
+        "sample_rows": df.sample(min(sample_rows, df.height)).to_dicts(),
+    }
+    for name, dtype in df.schema.items():
+        col = df[name]
+        entry = {
+            "name": name,
+            "type": str(dtype),
+            "null_pct": round(100 * col.null_count() / max(df.height, 1), 1),
+            "distinct": col.n_unique(),
+        }
+        if dtype.is_numeric() or dtype.is_temporal():
+            entry["min"], entry["max"] = col.min(), col.max()
+        else:
+            entry["top_values"] = (
+                col.drop_nulls().value_counts(sort=True).head(5)[name].to_list()
+            )
+        profile["columns"].append(entry)
+    return profile
+```
+
+Catalog table:
+
+```sql
 CREATE TABLE rag_catalog (
   upload_id    text,
   file_name    text,
@@ -59,40 +117,50 @@ CREATE TABLE rag_catalog (
   parquet_url  text,
   row_count    bigint,
   columns      jsonb,         -- [{"name":"region","type":"text","role":"category","examples":[...]}]
-  summary      text,
+  summary      text,          -- LLM-written, 3 to 5 sentences
   kind         text,          -- 'table' or 'text'
   loaded_at    timestamptz,
   PRIMARY KEY (upload_id, sheet_name)
 );
+```
 
-Step 4, index the summary. One document per sheet goes to Azure AI Search with the summary as the embedded text and the catalog key as metadata. 
-The Notes sheet, which the profiler flags as text-heavy, is the one exception: its rows are chunked in groups and indexed as ordinary text, because people 
-ask about notes the way they ask about documents.
+### Step 4: index the summary
 
-Result for this workbook: 3 index documents plus about 15 text chunks for Notes, instead of 1.1 million. Ingestion time drops from tens of minutes to under a minute, 
-and nothing about the workbook was thrown away.
+One document per sheet goes to Azure AI Search with the summary as the embedded text and the catalog key as metadata.
 
-Worked example: answering a question
+The **Notes** sheet is the exception: the profiler flags it as text-heavy (long cells, mostly string columns), so its rows are chunked in groups of 20 to 50 with the header repeated and indexed as ordinary text.
 
-User asks: "Which regions missed their target in March 2024?"
+**Result for this workbook:** 3 index documents plus about 15 text chunks for Notes, instead of 1.1 million. Ingestion drops from tens of minutes to under a minute. Nothing was thrown away.
 
-Vector search over the index returns the Transactions and Targets summaries as top hits. The router sees kind = table and takes the SQL path.
-The service loads both catalog rows and gives the LLM the table names, column lists with roles and example values, and the question. It asks for one PostgreSQL SELECT.
-The LLM returns something like:
+## Worked example: answering a question
+
+User asks: *"Which regions missed their target in March 2024?"*
+
+1. Vector search over the index returns the Transactions and Targets summaries. The router sees `kind = table` and takes the SQL path.
+2. The service loads both catalog rows and gives the LLM the table names, column lists with roles and example values, and the question. It asks for one PostgreSQL `SELECT`.
+3. The LLM returns:
+
+```sql
 SELECT t.region, SUM(x.net_amount) AS actual, t.target_amount
 FROM wb_7f3a.transactions x
-JOIN wb_7f3a.targets t ON t.region = x.region AND t.month = date_trunc('month', x.invoice_date)
-WHERE x.invoice_date >= '2024-03-01' AND x.invoice_date < '2024-04-01'
+JOIN wb_7f3a.targets t
+  ON t.region = x.region
+ AND t.month  = date_trunc('month', x.invoice_date)
+WHERE x.invoice_date >= '2024-03-01'
+  AND x.invoice_date <  '2024-04-01'
 GROUP BY t.region, t.target_amount
 HAVING SUM(x.net_amount) < t.target_amount;
-The service runs it under guardrails and gets back four rows.
-The LLM phrases the answer and cites the file and sheets. If the query errors, the error text goes back to the LLM for one retry, which fixes most column-name mistakes.
+```
 
-The guardrails are what make running model-written SQL acceptable:
+4. The service runs it under guardrails and gets back four rows.
+5. The LLM phrases the answer and cites the file and sheets. On a SQL error, the error text goes back to the LLM for one retry.
 
+### Guardrails for model-written SQL
+
+```python
 import psycopg
 
-with psycopg.connect(pg_uri_readonly_role) as conn:   # role has SELECT only, on wb_* schemas
+with psycopg.connect(pg_uri_readonly_role) as conn:   # role has SELECT only on wb_* schemas
     conn.read_only = True
     with conn.cursor() as cur:
         cur.execute("SET LOCAL statement_timeout = '15s'")
@@ -101,27 +169,57 @@ with psycopg.connect(pg_uri_readonly_role) as conn:   # role has SELECT only, on
             raise ValueError("only SELECT allowed")
         cur.execute(f"SELECT * FROM ({sql.rstrip(';')}) q LIMIT 200")
         rows = cur.fetchall()
+```
 
-A dedicated Postgres role with SELECT only, a read-only transaction, a 15-second timeout, a row cap, and a search path pinned to the one upload's schema. 
-Even a bad query cannot write, cannot run forever, cannot return a million rows, and cannot see another tenant's upload.
+- Dedicated Postgres role with `SELECT` only
+- Read-only transaction
+- 15-second statement timeout
+- Row cap of 200
+- `search_path` pinned to the one upload's schema, so one tenant cannot see another's data
 
-Why this handles very large workbooks
+## Why this handles very large workbooks
 
-Parsing cost is paid once per sheet, in parallel across Function App instances, with the fastest available parser. No embedding calls for data rows at all.
-Postgres is built for a million rows. Aggregations over a 1M-row table take well under a second. Add a B-tree index on the one or two columns users filter on most, 
-typically a date and a category, and it stays fast as uploads accumulate.
-Re-uploads are clean. A new version gets a new upload id and schema. When its load finishes, you update the catalog pointer and drop the old schema. No orphaned rows, 
-no duplicate index entries.
-Cold data can leave Postgres. If a workbook has not been queried in 90 days, drop its schema and keep the Parquet. Reloading from Parquet when someone asks is a few seconds, 
-so Postgres only holds what is active.
-Very wide or very tall sheets that exceed Function memory can be read in row batches, since fastexcel supports skip_rows and n_rows on sheet loads, appending each batch to the 
-same Postgres table and the same Parquet dataset.
+- **Parsing cost is paid once per sheet**, in parallel across Function App instances, with the fastest available parser. No embedding calls for data rows at all.
+- **Postgres is built for a million rows.** Aggregations over a 1M-row table take well under a second. Add a B-tree index on the one or two columns users filter on most (typically a date and a category).
+- **Re-uploads are clean.** A new version gets a new `upload_id` and schema. When its load finishes, update the catalog pointer and drop the old schema.
+- **Cold data can leave Postgres.** If a workbook has not been queried in 90 days, drop its schema and keep the Parquet. Reloading takes seconds.
+- **Very wide or tall sheets** that exceed Function memory can be read in row batches (`fastexcel` supports `skip_rows` and `n_rows`), appending each batch to the same table and Parquet dataset.
 
-What to decide before building
+## Function App settings
 
-One Postgres schema per upload is simple and tenant-safe. If you need cross-workbook queries, add a tenant_id column and a shared schema instead.
-Decide the threshold for "text sheet versus data sheet". A starting rule is average cell length above 40 characters or more than half the columns being free text.
-Column names from Excel are messy. The cleaner above handles most cases, but keep the original header in the catalog so the LLM can map the user's words to the cleaned name.
+| Setting                          | Value                               |
+|----------------------------------|-------------------------------------|
+| Plan                             | Flex Consumption, 4,096 MB instance |
+| `FUNCTIONS_WORKER_PROCESS_COUNT` | 2 to 4 (Python)                     |
+| Fan-out                          | one queue message per sheet         |
+| Dependencies for Excel path      | `polars`, `fastexcel`, `adbc-driver-postgresql` (or `psycopg[binary]`) |
+| Build                            | remote build (keeps package under 1 GB) |
 
-If this is going to your team for sign-off, I can turn it into a shareable design page with the diagrams and the schema.
+## Decisions to make before building
 
+- **Schema per upload vs shared schema.** One schema per upload is simple and tenant-safe. For cross-workbook queries, use a shared schema with a `tenant_id` column instead.
+- **Text sheet vs data sheet threshold.** Starting rule: average cell length above 40 characters, or more than half the columns being free text, means "text".
+- **Column name mapping.** Keep the original Excel header in the catalog next to the cleaned name so the LLM can map the user's words to the right column.
+- **Formulas.** calamine returns cached values and does not recalculate. Files saved by tools that never computed formulas need a LibreOffice headless pass first.
+
+## Index-side changes (do once, in the new index)
+
+- `stored: false` on vector fields (up to 50% storage saving, irreversible, index-creation only)
+- Scalar or binary quantization on (cuts the in-memory vector quota about 4x)
+- Content field non-retrievable; keep a Blob pointer instead
+- Move off S3 HD to standard S3 or an L tier once the Excel pipeline is fixed, since S3 HD caps a single index at 100 GB
+
+## References
+
+- Polars `read_excel`: https://docs.pola.rs/api/python/stable/reference/api/polars.read_excel.html
+- Polars `write_parquet`: https://docs.pola.rs/api/python/stable/reference/api/polars.DataFrame.write_parquet.html
+- Polars `write_database`: https://docs.pola.rs/api/python/stable/reference/api/polars.DataFrame.write_database.html
+- fastexcel: https://pypi.org/project/fastexcel
+- psycopg 3 COPY: https://www.psycopg.org/psycopg3/docs/basic/copy.html
+- psycopg 3 transactions: https://www.psycopg.org/psycopg3/docs/basic/transactions.html
+- Azure AI Search service limits: https://learn.microsoft.com/azure/search/search-limits-quotas-capacity
+- Azure AI Search vector compression: https://learn.microsoft.com/azure/search/vector-search-how-to-configure-compression-storage
+- Azure AI Search push indexing: https://learn.microsoft.com/azure/search/tutorial-optimize-indexing-push-api
+- Azure Functions Flex Consumption: https://learn.microsoft.com/azure/azure-functions/flex-consumption-plan
+- Excel reader benchmark: https://hakibenita.com/fast-excel-python
+- SQuARE paper on spreadsheet RAG: https://arxiv.org/html/2512.04292v1
