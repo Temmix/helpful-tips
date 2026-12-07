@@ -1,4 +1,4 @@
-Here is the full picture for Option B, built around one example workbook so each step is concrete.
+Here is the full picture for this option, built around one example workbook so each step is concrete.
 
 The division of labour
 
